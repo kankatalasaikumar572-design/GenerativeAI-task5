@@ -1,0 +1,122 @@
+# Install Libraries
+!pip install torch torchvision matplotlib pillow
+
+import torch
+from torchvision import models, transforms
+from PIL import Image
+import matplotlib.pyplot as plt
+import copy
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Upload Images
+from google.colab import files
+uploaded = files.upload()
+
+# Replace these names with your uploaded file names
+content_img = Image.open("content.jpg").convert("RGB")
+style_img = Image.open("style.jpg").convert("RGB")
+
+loader = transforms.Compose([
+    transforms.Resize((512, 512)),
+    transforms.ToTensor()
+])
+
+content = loader(content_img).unsqueeze(0).to(device)
+style = loader(style_img).unsqueeze(0).to(device)
+
+unloader = transforms.ToPILImage()
+
+cnn = models.vgg19(weights=models.VGG19_Weights.DEFAULT).features.to(device).eval()
+
+content_layers = ['21']
+style_layers = ['0','5','10','19','28']
+
+def gram_matrix(input):
+    b,c,h,w = input.size()
+    features = input.view(c,h*w)
+    G = torch.mm(features,features.t())
+    return G.div(c*h*w)
+
+class ContentLoss(torch.nn.Module):
+    def __init__(self,target):
+        super().__init__()
+        self.target=target.detach()
+    def forward(self,input):
+        self.loss=torch.nn.functional.mse_loss(input,self.target)
+        return input
+
+class StyleLoss(torch.nn.Module):
+    def __init__(self,target_feature):
+        super().__init__()
+        self.target=gram_matrix(target_feature).detach()
+    def forward(self,input):
+        G=gram_matrix(input)
+        self.loss=torch.nn.functional.mse_loss(G,self.target)
+        return input
+
+model = copy.deepcopy(cnn)
+content_losses=[]
+style_losses=[]
+
+i=0
+for layer in cnn.children():
+    if isinstance(layer,torch.nn.Conv2d):
+        i+=1
+        name=str(i)
+    elif isinstance(layer,torch.nn.ReLU):
+        name='relu_'+str(i)
+        layer=torch.nn.ReLU(inplace=False)
+    elif isinstance(layer,torch.nn.MaxPool2d):
+        name='pool_'+str(i)
+    else:
+        name='bn_'+str(i)
+
+    model.add_module(name,layer)
+
+    if name in content_layers:
+        target=model(content).detach()
+        content_loss=ContentLoss(target)
+        model.add_module("content_loss_"+name,content_loss)
+        content_losses.append(content_loss)
+
+    if name in style_layers:
+        target_feature=model(style).detach()
+        style_loss=StyleLoss(target_feature)
+        model.add_module("style_loss_"+name,style_loss)
+        style_losses.append(style_loss)
+
+input_img=content.clone()
+optimizer=torch.optim.LBFGS([input_img.requires_grad_()])
+
+steps=[300]
+while steps[0]<=300:
+    def closure():
+        input_img.data.clamp_(0,1)
+        optimizer.zero_grad()
+        model(input_img)
+        style_score=0
+        content_score=0
+        for sl in style_losses:
+            style_score+=sl.loss
+        for cl in content_losses:
+            content_score+=cl.loss
+        loss=style_score*1000000+content_score
+        loss.backward()
+        steps[0]+=1
+        return loss
+    optimizer.step(closure)
+
+input_img.data.clamp_(0,1)
+
+output = unloader(input_img.squeeze().cpu())
+
+plt.figure(figsize=(8,8))
+plt.imshow(output)
+plt.axis("off")
+plt.show()
+
+output.save("stylized_output.jpg")
+
+from google.colab import files
+files.download("stylized_output.jpg")
